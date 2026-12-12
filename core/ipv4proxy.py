@@ -11,7 +11,7 @@
 import socket
 import threading
 
-from platformcode import logger
+from platformcode import config, logger
 
 _server = None
 _port = 0
@@ -28,7 +28,23 @@ def _is_private(addr):
             or (a.startswith("172.") and 16 <= int((a.split(".") + ["0", "0"])[1] or 0) <= 31))
 
 
+def _doh_ip(host):
+    # lo stesso DNS cifrato usato da Kodi: con il DNS del provider alcuni siti rispondono con la pagina di blocco
+    try:
+        if config.get_setting("resolver_dns"):
+            from core import resolverdns
+            ip = resolverdns.resolve(host)
+            if ip and ":" not in ip and not ip.startswith("["):
+                return ip
+    except Exception:
+        pass
+    return None
+
+
 def _connect(host, port):
+    ip = _doh_ip(host)
+    if ip:
+        host = ip
     infos = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM)
     if not infos:
         infos = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)

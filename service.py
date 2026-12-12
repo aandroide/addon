@@ -403,6 +403,14 @@ class AddonMonitor(xbmc.Monitor):
             if self.settings_pre.get('downloadenabled') != settings_post.get('downloadenabled'):
                 platformtools.itemlist_refresh()
 
+            if self.settings_pre.get("s4me_flaresolverr_dir", "") != settings_post.get("s4me_flaresolverr_dir", ""):
+                # scelta una cartella per FlareSolverr: se non c'e ancora lo si scarica li
+                try:
+                    from core import flaresolverr_pc
+                    threading.Thread(target=flaresolverr_pc.folder_changed).start()
+                except Exception:
+                    logger.error(traceback.format_exc())
+
             # backup settings
             filetools.copy(os.path.join(config.get_data_path(), "settings.xml"),
                            os.path.join(config.get_data_path(), "settings.bak"), True)
@@ -475,6 +483,17 @@ if __name__ == "__main__":
 
     # Test if all the required directories are created
     config.verify_directories_created()
+
+    # impostazione nascosta: la riga di FlareSolverr nelle impostazioni si vede solo su Windows
+    try:
+        is_windows = bool(xbmc.getCondVisibility("system.platform.windows"))
+        if bool(config.get_setting("s4me_platform_windows")) != is_windows:
+            config.set_setting("s4me_platform_windows", is_windows)
+        if is_windows and not config.get_setting("s4me_flaresolverr_dir"):
+            # cartella predefinita: cosi il percorso si vede nella riga delle impostazioni
+            config.set_setting("s4me_flaresolverr_dir", config.get_data_path().rstrip("\\/"))
+    except Exception:
+        logger.error(traceback.format_exc())
 
     if config.get_setting('autostart'):
         xbmc.executebuiltin('RunAddon(plugin.video.' + config.PLUGIN_NAME + ')')

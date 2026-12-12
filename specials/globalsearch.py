@@ -7,7 +7,7 @@ from core.item import Item
 from core import channeltools, servertools, scrapertools
 from platformcode import platformtools, config, logger
 from platformcode.launcher import run
-from threading import Thread
+from threading import Thread, Lock
 from specials.search import save_search
 
 if sys.version_info[0] >= 3:
@@ -34,6 +34,52 @@ def busy(state):
 def set_workers():
     workers = config.get_setting('thread_number') if config.get_setting('thread_number') > 0 else None
     return workers
+
+
+class DaemonExecutor(object):
+    """Come ThreadPoolExecutor ma con thread daemon: se l'utente chiude la ricerca o Kodi esce,
+    i siti lenti ancora in attesa non tengono in vita lo script (Kodi lo fermerebbe a forza)."""
+    def __init__(self, max_workers):
+        import queue
+        self._q = queue.Queue()
+        self._max = max(1, max_workers or min(32, (os.cpu_count() or 1) + 4))
+        self._threads = []
+        self._lock = Lock()
+
+    def _work(self):
+        while True:
+            item = self._q.get()
+            if item is None:
+                return
+            fut, fn, a, kw = item
+            if not fut.set_running_or_notify_cancel():
+                continue
+            try:
+                fut.set_result(fn(*a, **kw))
+            except BaseException as e:
+                fut.set_exception(e)
+
+    def submit(self, fn, *a, **kw):
+        fut = futures.Future()
+        self._q.put((fut, fn, a, kw))
+        with self._lock:
+            if len(self._threads) < self._max:
+                t = Thread(target=self._work)
+                t.daemon = True
+                t.start()
+                self._threads.append(t)
+        return fut
+
+    def shutdown(self, wait=False):
+        for _ in self._threads:
+            self._q.put(None)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.shutdown()
+        return False
 
 
 def Search(*args):
@@ -118,7 +164,39 @@ class SearchWindow(xbmcgui.WindowXML):
         except Exception as e:
             logger.error("S4Me: controllo aggiornamento app: %s" % e)
 
+        # Kodi che esce: chiude la finestra e ferma le ricerche, senza aspettare i siti lenti
+        def _watch_abort():
+            if xbmc.Monitor().waitForAbort(-1) and not self.exit_done:
+                self.exit = True
+                try:
+                    from core import s4me_assistant
+                    s4me_assistant.global_search_abort()
+                except Exception:
+                    pass
+                for th in self.search_threads:
+                    th.cancel()
+                try:
+                    self.close()
+                except Exception:
+                    pass
+        self.exit_done = False
+        watcher = Thread(target=_watch_abort)
+        watcher.daemon = True
+        watcher.start()
+
         self.doModal()
+        self.exit_done = True
+
+        # finestra chiusa (anche da Kodi che sta uscendo): le verifiche Cloudflare in coda non devono
+        # tenere in vita lo script, altrimenti Kodi lo ferma a forza dopo 5 secondi
+        self.exit = True
+        for th in self.search_threads:
+            th.cancel()
+        try:
+            from core import s4me_assistant
+            s4me_assistant.global_search_abort()
+        except Exception:
+            pass
 
     def lastSearch(self):
         logger.debug()
@@ -362,6 +440,17 @@ class SearchWindow(xbmcgui.WindowXML):
         except Exception:
             s4me = None
 
+        # FlareSolverr su PC: si avvia (o si scarica, la prima volta) prima di lanciare i canali, cosi le verifiche
+        # Cloudflare trovano il servizio gia pronto e nessun sito viene saltato per l'attesa dell'avvio
+        try:
+            from core import s4me_assistant as _assistant, flaresolverr_pc
+            if _assistant.is_enabled() and (_assistant.get_cf_method() == "flaresolverr"
+                                            or (_assistant.get_cf_method() == "auto" and _assistant._is_windows())):
+                flaresolverr_pc.ensure_running(_assistant.get_flaresolverr_url())
+        except Exception:
+            import traceback
+            logger.error(traceback.format_exc())
+
         # --- S4Me Assistant: pre-risoluzione domini ---
         # In sottofondo: i canali senza Cloudflare cercano subito, quelli con Cloudflare
         # aspettano solo la verifica del proprio sito (lock per dominio in s4me_assistant)
@@ -386,7 +475,7 @@ class SearchWindow(xbmcgui.WindowXML):
         # --- Fine S4Me Assistant ---
 
         try:
-            with futures.ThreadPoolExecutor(max_workers=set_workers()) as executor:
+            with DaemonExecutor(set_workers()) as executor:
                 for searchAction in self.getActions():
                     if self.exit: break
                     self.search_threads.append(executor.submit(self.get_channel_results, searchAction))
@@ -600,6 +689,7 @@ class SearchWindow(xbmcgui.WindowXML):
                     self.item.mode = self.item.type
                     self.item.text = scrapertools.title_unify(self.item.text)
                 thread = Thread(target=self.search)
+                thread.daemon = True
                 thread.start()
             elif self.item.mode in ['movie', 'tvshow', 'person_']:
                 self.select()
@@ -810,7 +900,13 @@ class SearchWindow(xbmcgui.WindowXML):
             busy(True)
             for th in self.search_threads:
                 th.cancel()
-            thread.join()
+            try:
+                from core import s4me_assistant
+                s4me_assistant.global_search_abort()
+            except Exception:
+                pass
+            # attesa limitata: Kodi ferma gli script che non si chiudono entro 5 secondi
+            thread.join(3)
             busy(False)
         self.close()
 

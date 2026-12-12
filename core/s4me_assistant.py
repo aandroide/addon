@@ -167,9 +167,22 @@ _global_search_lock = threading.Lock()
 _failed_until = {}
 
 
+_global_abort = threading.Event()
+
+
+def global_search_abort():
+    """Ricerca globale chiusa dall'utente: le verifiche in coda non partono piu."""
+    _global_abort.set()
+    # la richiesta gia in corso a FlareSolverr si interrompe chiudendo la sua sessione
+    t = threading.Thread(target=_close_flaresolverr_session)
+    t.daemon = True
+    t.start()
+
+
 def global_search_begin():
     """Da chiamare all'inizio della ricerca globale."""
     global _global_search_count
+    _global_abort.clear()
     with _global_search_lock:
         _global_search_count += 1
 
@@ -700,6 +713,9 @@ def get_cf_method():
         return "flaresolverr"
     if value in ("Automatico", 2, "2"):
         return "auto"
+    # su un PC Windows l'app non puo esserci: con l'indirizzo locale si usa FlareSolverr
+    if is_local() and _is_windows():
+        return "flaresolverr"
     return "app"
 
 
@@ -1003,6 +1019,13 @@ def _close_flaresolverr_session():
 
 
 def _resolve_with_flaresolverr(domain):
+    # su PC: se FlareSolverr e spento lo avvia, la prima volta chiede di scaricarlo
+    try:
+        from core import flaresolverr_pc
+        flaresolverr_pc.ensure_running(get_flaresolverr_url())
+    except Exception:
+        import traceback
+        logger.error(traceback.format_exc())
     try:
         return _resolve_with_flaresolverr_inner(domain)
     finally:
@@ -1018,6 +1041,8 @@ def _resolve_with_flaresolverr_inner(domain):
     for attempt in (1, 2):
         # una sola richiesta alla volta: la sessione FlareSolverr e condivisa tra i thread
         with _flare_request_lock:
+            if _global_abort.is_set():
+                return False
             manager = _get_flaresolverr(reset=(attempt == 2))
             if not manager:
                 continue
@@ -1049,6 +1074,8 @@ def _resolve_with_flaresolverr_inner(domain):
                     logger.info("S4Me: FlareSolverr, %s ancora in challenge, attendo %.1f s e ripeto (%d/%d)"
                                 % (domain, wait, poll, len(FLARE_POLL_WAITS)))
                     time.sleep(wait)
+                    if _global_abort.is_set():
+                        return False
                     resp = manager.request(target, tries=1)
                     data = resp.json() if resp else {}
             except Exception as e:
@@ -1563,6 +1590,14 @@ def _notify(msg):
         xbmcgui.Dialog().notification("S4Me Assistant", msg, xbmcgui.NOTIFICATION_INFO, 8000)
     except Exception:
         pass
+
+
+def _is_windows():
+    try:
+        import xbmc
+        return xbmc.getCondVisibility("system.platform.windows")
+    except Exception:
+        return False
 
 
 def _is_android():
