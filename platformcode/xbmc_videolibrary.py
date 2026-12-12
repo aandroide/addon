@@ -21,13 +21,36 @@ from xml.dom import minidom
 
 
 def mark_auto_as_watched(item):
+    # Allo stop Kodi interroga ancora l'indirizzo del video: con i proxy locali di S4Me (vidxgo, vixsrc), che girano in
+    # questo interprete Python, una chiamata al player fatta in quel momento resta ferma e tiene occupato l'interprete,
+    # il proxy non risponde e Kodi aspetta 20 s per ogni interrogazione (schermo nero). La fine della riproduzione
+    # si sa quindi dagli avvisi di Kodi, che arrivano durante xbmc.sleep, e dopo non si chiama piu' il player.
+    class Fine(xbmc.Player):
+        def __init__(self):
+            xbmc.Player.__init__(self)
+            self.arrivata = False
+
+        def onPlayBackStopped(self):
+            self.arrivata = True
+
+        def onPlayBackEnded(self):
+            self.arrivata = True
+
+        def onPlayBackError(self):
+            self.arrivata = True
+
     def mark_as_watched_subThread(item):
         logger.debug()
+        fine = Fine()       # creato qui: gli avvisi arrivano al thread che lo crea
+
+        def in_riproduzione():
+            return not fine.arrivata and platformtools.is_playing()
+
         actual_time = 0
         total_time = 0
 
         time_limit = time.time() + 10
-        while not platformtools.is_playing() and time.time() < time_limit:
+        while not in_riproduzione() and time.time() < time_limit:
             time.sleep(1)
 
         marked = False
@@ -52,10 +75,10 @@ def mark_auto_as_watched(item):
             logger.debug(next_episode)
 
         while not xbmc.Monitor().abortRequested():
-            if not platformtools.is_playing(): break
-            try: actual_time = xbmc.Player().getTime()
+            if not in_riproduzione(): break
+            try: actual_time = xbmc.Player().getTime() if in_riproduzione() else actual_time
             except: pass
-            try: total_time = xbmc.Player().getTotalTime()
+            try: total_time = xbmc.Player().getTotalTime() if in_riproduzione() else total_time
             except: pass
 
             mark_time = total_time * percentage
@@ -87,7 +110,7 @@ def mark_auto_as_watched(item):
             # check for next Episode
             if next_episode and sync and time_from_end >= difference:
                 nextdialog = NextDialog(ND, config.get_runtime_path())
-                while platformtools.is_playing() and not nextdialog.is_exit():
+                while in_riproduzione() and not nextdialog.is_exit():
                     xbmc.sleep(100)
                 if nextdialog.continuewatching:
                     next_episode.next_ep = True
@@ -101,7 +124,7 @@ def mark_auto_as_watched(item):
         # Silent sync with Trakt
         if sync and config.get_setting("trakt_sync"): sync_trakt_kodi()
 
-        while platformtools.is_playing():
+        while in_riproduzione():
             xbmc.sleep(300)
 
         if (marked and total_time < 20) or not marked:
