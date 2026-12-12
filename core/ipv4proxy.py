@@ -16,6 +16,8 @@ from platformcode import config, logger
 _server = None
 _port = 0
 _lock = threading.Lock()
+_stopped = threading.Event()
+_open = set()  # collegamenti aperti, da chiudere quando lo script finisce
 
 
 def _is_private(addr):
@@ -85,6 +87,7 @@ def _copy(src, dst):
 
 def _handle(client):
     up = None
+    _open.add(client)
     try:
         data = _read_head(client)
         if not data:
@@ -113,6 +116,7 @@ def _handle(client):
             lines[0] = "%s %s %s" % (parts[0], path, parts[2])
             lines = [l for l in lines if not l.lower().startswith("proxy-connection")]
             up.sendall(("\r\n".join(lines) + "\r\n\r\n").encode("iso-8859-1") + extra)
+        _open.add(up)
         t = threading.Thread(target=_copy, args=(up, client))
         t.daemon = True
         t.start()
@@ -124,15 +128,20 @@ def _handle(client):
         for s in (up, client):
             try:
                 if s:
+                    _open.discard(s)
                     s.close()
             except Exception:
                 pass
 
 
 def _accept_loop(srv):
-    while True:
+    # attesa a tempo: fermo senza limite su accept() il thread non finirebbe mai e bloccherebbe Kodi in chiusura
+    srv.settimeout(1)
+    while not _stopped.is_set():
         try:
             c, addr = srv.accept()
+        except socket.timeout:
+            continue
         except Exception:
             return
         if not _is_private(addr[0]):
@@ -147,6 +156,8 @@ def start():
     """Avvia il proxy (una sola volta per processo). Ritorna la porta, 0 se non parte."""
     global _server, _port
     with _lock:
+        if _stopped.is_set():
+            return 0
         if _server:
             return _port
         try:
@@ -164,6 +175,21 @@ def start():
         t.start()
         logger.info("S4Me: proxy IPv4 per FlareSolverr in ascolto sulla porta %d" % _port)
         return _port
+
+
+def stop():
+    """Script finito: chiude il proxy e i collegamenti rimasti aperti."""
+    global _server
+    _stopped.set()
+    with _lock:
+        server, _server = _server, None
+    for s in [server] + list(_open):
+        try:
+            if s is not server:
+                s.shutdown(socket.SHUT_RDWR)  # sveglia chi sta ancora leggendo
+            s.close()
+        except Exception:
+            pass
 
 
 def lan_ip():

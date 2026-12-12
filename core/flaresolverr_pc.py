@@ -38,6 +38,25 @@ PROP_CHOSEN = "s4me_flaresolverr_chosen"
 _lock = threading.Lock()
 
 
+def _use_app_instead():
+    """Chi non vuole FlareSolverr usa S4Me Assistant su un telefono, una Fire Stick o un emulatore Android."""
+    from core import s4me_assistant
+    current = config.get_setting("s4me_remote_ip", default="127.0.0.1:8787") or "127.0.0.1:8787"
+    address = xbmcgui.Dialog().input("Indirizzo mostrato da S4Me Assistant (IP:porta)", str(current))
+    if not address:
+        return False
+    config.set_setting("s4me_remote_ip", address.strip())
+    config.set_setting("s4me_cf_method", 0)
+    ok, message = s4me_assistant._raw_test_connection()
+    logger.info("S4Me: su questo PC si usa l'app, indirizzo %s, risponde: %s" % (address.strip(), ok))
+    if ok:
+        _notify("Uso S4Me Assistant su %s" % address.strip())
+    else:
+        xbmcgui.Dialog().ok("S4Me Assistant", "L'app non risponde su %s.\nAprila sul dispositivo e controlla "
+                                              "l'indirizzo nelle impostazioni di S4Me." % address.strip())
+    return True
+
+
 def is_windows():
     return bool(xbmc.getCondVisibility("system.platform.windows"))
 
@@ -245,9 +264,14 @@ def ensure_running(url):
                 return
             logger.info("S4Me: FlareSolverr non scaricato, chiedo il permesso")
             # senza risposta entro 30 secondi vale "No": la ricerca non resta in attesa
-            if not xbmcgui.Dialog().yesno(TITLE, "Per aprire questo sito serve FlareSolverr (%s).\n"
-                                          "Lo scarico adesso? Serve solo la prima volta." % SIZE_TEXT,
-                                          autoclose=30000) or not choose_folder() or not download():
+            choice = xbmcgui.Dialog().yesnocustom(
+                "Verifica Cloudflare",
+                "Alcuni siti chiedono una verifica. Puoi scaricare FlareSolverr su questo PC (%s) "
+                "oppure usare l'app S4Me Assistant su un telefono o una Fire Stick." % SIZE_TEXT,
+                customlabel="Usa l'app", nolabel="Non ora", yeslabel="Scarica", autoclose=30000)
+            if choice == 2 and _use_app_instead():
+                return
+            if choice != 1 or not choose_folder() or not download():
                 logger.info("S4Me: FlareSolverr, scaricamento rifiutato o non riuscito")
                 window.setProperty(PROP_DECLINED, "1")
                 return

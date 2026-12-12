@@ -120,18 +120,19 @@ def _send_heartbeat(pos, payload=None, timeout=RELAY_CONNECT_TIMEOUT + 1):
 
 def _custode(srv):
     """Un solo thread: heartbeat, rinnovo token e chiusura del proxy a fine riproduzione.
-    Attesa con time.sleep e nessuna altra API di Kodi oltre a isPlaying: il thread non deve tenere
+    Attesa con time.sleep e nessuna altra API di Kodi oltre a isPlaying e abortRequested: il thread non deve tenere
     occupato l'interprete mentre Kodi sonda l'URL appena chiuso."""
-    player = None
+    player = monitor = None
     try:
         import xbmc
         player = xbmc.Player()
+        monitor = xbmc.Monitor()
     except Exception:
         pass
     inizio = time.time()
     while _PROXY['server'] is srv:
         time.sleep(POLL)
-        if _PROXY['server'] is not srv:
+        if _PROXY['server'] is not srv or (monitor and monitor.abortRequested()):
             break
         if not _PROXY['richieste']:
             # Kodi non ha ancora chiesto nulla (puo' metterci diversi secondi ad aprire il file):
@@ -357,6 +358,8 @@ def _start_proxy():
     _stop_proxy()
     import http.server, socketserver
 
+    from core.hls_anticipo import AttesaRichieste
+
     class _Srv(socketserver.ThreadingMixIn, http.server.HTTPServer):
         daemon_threads = True
         allow_reuse_address = True
@@ -364,7 +367,7 @@ def _start_proxy():
         def handle_error(self, request, client_address):
             pass
 
-    class _Handler(http.server.BaseHTTPRequestHandler):
+    class _Handler(AttesaRichieste, http.server.BaseHTTPRequestHandler):
         protocol_version = 'HTTP/1.1'
         timeout = 20
 

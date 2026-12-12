@@ -42,13 +42,18 @@ class DaemonExecutor(object):
     def __init__(self, max_workers):
         import queue
         self._q = queue.Queue()
+        self._empty = queue.Empty
         self._max = max(1, max_workers or min(32, (os.cpu_count() or 1) + 4))
         self._threads = []
         self._lock = Lock()
 
     def _work(self):
         while True:
-            item = self._q.get()
+            # attesa a tempo: con un'attesa senza limite Kodi non riesce a fermare il thread quando esce
+            try:
+                item = self._q.get(timeout=1)
+            except self._empty:
+                continue
             if item is None:
                 return
             fut, fn, a, kw = item
@@ -56,8 +61,12 @@ class DaemonExecutor(object):
                 continue
             try:
                 fut.set_result(fn(*a, **kw))
-            except BaseException as e:
+            except Exception as e:
                 fut.set_exception(e)
+            except BaseException as e:
+                # SystemExit: Kodi sta fermando lo script, il thread deve finire qui
+                fut.set_exception(e)
+                return
 
     def submit(self, fn, *a, **kw):
         fut = futures.Future()
@@ -82,10 +91,53 @@ class DaemonExecutor(object):
         return False
 
 
+# ricerca aperta come cartella: indica a quale cartella non rispondere con una nuova ricerca
+PROP_FOLDER = 's4me_ricerca_da_cartella'
+
+
+def _opened_as_folder(item):
+    """La ricerca e' una finestra, non un elenco. Se Kodi la apre come cartella (preferiti, skin, vecchie
+    ricerche salvate) resta in attesa dell'elenco, la riapre a ogni Indietro e in chiusura si blocca.
+    In quel caso si chiude subito la cartella e si rilancia la ricerca come azione. Alla chiusura della
+    finestra Kodi richiede la cartella che c'era sotto: quella volta si torna soltanto indietro."""
+    try:
+        handle = int(sys.argv[1])
+    except Exception:
+        return False
+    if handle < 0:
+        return False
+    import xbmcplugin
+    home = xbmcgui.Window(10000)
+    xbmcplugin.endOfDirectory(handle, succeeded=True, updateListing=False, cacheToDisc=False)
+    state, when, url = (home.getProperty(PROP_FOLDER).split('|', 2) + ['', ''])[:3]
+    elapsed = time.time() - int(when or 0)
+    if url == sys.argv[2] and state == 'aperta' and elapsed < 3:
+        return True  # Kodi ha chiesto due volte la stessa cartella: la ricerca sta gia partendo
+    if url == sys.argv[2] and (state == 'aperta' or elapsed < 3):
+        # il segno resta per 3 secondi: a volte Kodi richiede la cartella piu volte di seguito
+        if state == 'aperta':
+            home.setProperty(PROP_FOLDER, 'chiusa|%d|%s' % (time.time(), url))
+        xbmc.executebuiltin('Action(Back)')
+    else:
+        home.setProperty(PROP_FOLDER, 'aperta|%d|%s' % (time.time(), sys.argv[2]))
+        xbmc.executebuiltin('RunPlugin(%s?%s)' % (sys.argv[0], item.clone(folder=False, da_cartella=sys.argv[2]).tourl()))
+    return True
+
+
 def Search(*args):
+    if args and _opened_as_folder(args[0]):
+        return
+    folder = args[0].da_cartella if args else ''
+    if folder:
+        del args[0].da_cartella  # non deve finire nelle ricerche salvate
     xbmc.executebuiltin('Dialog.Close(all)')
     w = SearchWindow('GlobalSearch.xml', config.get_runtime_path())
-    w.start(*args)
+    try:
+        w.start(*args)
+    finally:
+        home = xbmcgui.Window(10000)
+        if folder and home.getProperty(PROP_FOLDER):
+            home.setProperty(PROP_FOLDER, 'chiusa|%d|%s' % (time.time(), folder))
     del w
 
 # Actions
@@ -164,9 +216,17 @@ class SearchWindow(xbmcgui.WindowXML):
         except Exception as e:
             logger.error("S4Me: controllo aggiornamento app: %s" % e)
 
-        # Kodi che esce: chiude la finestra e ferma le ricerche, senza aspettare i siti lenti
+        # Kodi che esce: chiude la finestra e ferma le ricerche, senza aspettare i siti lenti.
+        # Lo stesso se dalla ricerca si va alla schermata principale: la finestra resterebbe aperta sotto,
+        # con il suo script, e a volte Kodi non riesce piu a chiudersi
         def _watch_abort():
-            if xbmc.Monitor().waitForAbort(-1) and not self.exit_done:
+            monitor = xbmc.Monitor()
+            player = xbmc.Player()
+            in_home = 0
+            while in_home < 2 and not closed.wait(1) and not monitor.abortRequested():
+                at_home = self.shown and xbmcgui.getCurrentWindowId() == 10000 and not player.isPlaying()
+                in_home = in_home + 1 if at_home else 0
+            if not self.exit_done:
                 self.exit = True
                 try:
                     from core import s4me_assistant
@@ -180,12 +240,19 @@ class SearchWindow(xbmcgui.WindowXML):
                 except Exception:
                     pass
         self.exit_done = False
+        closed = threading.Event()
+        self.shown = False  # diventa True quando la finestra compare
         watcher = Thread(target=_watch_abort)
         watcher.daemon = True
         watcher.start()
 
-        self.doModal()
-        self.exit_done = True
+        try:
+            self.doModal()
+        finally:
+            # si aspetta la fine del controllo: ancora vivo mentre lo script si smonta bloccherebbe Kodi
+            self.exit_done = True
+            closed.set()
+            watcher.join(3)
 
         # finestra chiusa (anche da Kodi che sta uscendo): le verifiche Cloudflare in coda non devono
         # tenere in vita lo script, altrimenti Kodi lo ferma a forza dopo 5 secondi
@@ -444,8 +511,7 @@ class SearchWindow(xbmcgui.WindowXML):
         # Cloudflare trovano il servizio gia pronto e nessun sito viene saltato per l'attesa dell'avvio
         try:
             from core import s4me_assistant as _assistant, flaresolverr_pc
-            if _assistant.is_enabled() and (_assistant.get_cf_method() == "flaresolverr"
-                                            or (_assistant.get_cf_method() == "auto" and _assistant._is_windows())):
+            if _assistant.is_enabled() and _assistant.needs_flaresolverr():
                 flaresolverr_pc.ensure_running(_assistant.get_flaresolverr_url())
         except Exception:
             import traceback
@@ -661,6 +727,7 @@ class SearchWindow(xbmcgui.WindowXML):
                 self.RESULTS.addItems(items)
 
     def onInit(self):
+        self.shown = True
         self.time = time.time()
 
         # collect controls

@@ -7,6 +7,7 @@
 # playlist perche' Kodi chieda tutto a lui, e mentre Kodi guarda un pezzo prepara i successivi.
 
 import re
+import select
 import threading
 import time
 import traceback
@@ -201,6 +202,19 @@ class _Flusso(object):
             return elenco.index(url)
 
 
+class AttesaRichieste(object):
+    """Da unire al gestore di un server locale. Kodi tiene aperti i collegamenti anche dopo lo stop: l'attesa della
+    richiesta successiva guarda ogni secondo se il server e' stato chiuso, altrimenti il thread resterebbe fermo
+    fino al timeout e Kodi non riuscirebbe a chiudersi. Su Windows chiudere il socket da fuori non lo sveglia."""
+    def handle_one_request(self):
+        fine = time.time() + self.timeout
+        while not select.select([self.connection], [], [], 1)[0]:
+            if self.server.socket.fileno() == -1 or time.time() > fine:
+                self.close_connection = True
+                return
+        super(AttesaRichieste, self).handle_one_request()
+
+
 def _apri(flusso):
     import http.server
     import socketserver
@@ -212,7 +226,7 @@ def _apri(flusso):
         def handle_error(self, request, client_address):
             pass
 
-    class _Gestore(http.server.BaseHTTPRequestHandler):
+    class _Gestore(AttesaRichieste, http.server.BaseHTTPRequestHandler):
         protocol_version = 'HTTP/1.1'
         timeout = 60
 
@@ -278,16 +292,17 @@ def _apri(flusso):
 def _custode(srv, flusso):
     """Chiude il proxy quando Kodi non lo usa piu'. A Kodi si chiede solo dopo un po' senza richieste
     (in pausa il player non chiede nulla ma il video e' ancora aperto)."""
-    player = None
+    player = monitor = None
     try:
         import xbmc
         player = xbmc.Player()
+        monitor = xbmc.Monitor()
     except Exception:
         pass
     inizio = time.time()
     while _STATO['server'] is srv:
         time.sleep(POLL)
-        if _STATO['server'] is not srv:
+        if _STATO['server'] is not srv or (monitor and monitor.abortRequested()):
             break
         if not flusso.richieste:
             if time.time() - inizio > ATTESA_AVVIO:

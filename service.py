@@ -346,6 +346,7 @@ class AddonMonitor(xbmc.Monitor):
         self.scheduleScreenOnJobs()
         self.scheduleUpdater()
         self.scheduleUA()
+        self.scheduleCookieCleanup()
 
         if not needsReload:  # do not run videolibrary update if service needs to be reloaded
             # videolibrary wait
@@ -452,6 +453,12 @@ class AddonMonitor(xbmc.Monitor):
             self.updaterPeriod = config.get_setting('addon_update_timer')
             schedule.every(self.updaterPeriod).hours.do(updaterCheck).tag('updater')
             logger.debug('scheduled updater every ' + str(self.updaterPeriod) + ' hours')
+
+    def scheduleCookieCleanup(self):
+        # cookie di Cloudflare scaduti o di siti non piu usati: all'avvio e poi ogni 6 ore
+        from core import s4me_assistant
+        run_threaded(s4me_assistant.cleanup_expired_cookies, ())
+        schedule.every(6).hours.do(run_threaded, s4me_assistant.cleanup_expired_cookies, ()).tag('cookies')
 
     def scheduleUA(self):
         get_ua_list()

@@ -564,6 +564,7 @@ def load_domain_cookies(domain, force=False):
                 logger.info("S4Me: UA globale aggiornato: %s" % user_agent[:60])
             
             _cookies_loaded_domains.add(domain)
+            _mark_cookie_used(cookie_file)
             logger.info("S4Me: %d cookie di %s caricati OK" % (count, domain))
             
             # Verifica: cerca cf_clearance nel jar
@@ -713,10 +714,41 @@ def get_cf_method():
         return "flaresolverr"
     if value in ("Automatico", 2, "2"):
         return "auto"
-    # su un PC Windows l'app non puo esserci: con l'indirizzo locale si usa FlareSolverr
-    if is_local() and _is_windows():
+    # PC Windows con l'indirizzo predefinito (127.0.0.1): l'app c'e solo con un emulatore Android.
+    # Se risponde si usa, altrimenti FlareSolverr. Con l'indirizzo di un telefono si usa sempre l'app.
+    if is_local() and _is_windows() and not _local_app_open():
         return "flaresolverr"
     return "app"
+
+
+_local_app_state = (0, False)
+
+
+def _local_app_open():
+    """True se sulla porta dell'app di questo stesso PC risponde qualcuno (emulatore Android).
+    Attesa breve: su Windows una porta chiusa fa aspettare circa 2 secondi."""
+    global _local_app_state
+    checked, state = _local_app_state
+    if time.time() - checked < 30:
+        return state
+    import socket
+    try:
+        socket.create_connection(("127.0.0.1", get_remote_port()), timeout=0.3).close()
+        state = True
+    except Exception:
+        state = False
+    _local_app_state = (time.time(), state)
+    return state
+
+
+def needs_flaresolverr():
+    """True se prima di una ricerca conviene avviare FlareSolverr: con 'Automatico' solo se l'app non risponde."""
+    method = get_cf_method()
+    if method != "auto":
+        return method == "flaresolverr"
+    if not _is_windows():
+        return False
+    return not (_local_app_open() if is_local() else _raw_test_connection()[0])
 
 
 def get_flaresolverr_url():
@@ -1023,6 +1055,9 @@ def _resolve_with_flaresolverr(domain):
     try:
         from core import flaresolverr_pc
         flaresolverr_pc.ensure_running(get_flaresolverr_url())
+        if get_cf_method() == "app":
+            # alla domanda l'utente ha scelto di usare l'app
+            return _resolve_with_app(domain)
     except Exception:
         import traceback
         logger.error(traceback.format_exc())
@@ -1142,9 +1177,9 @@ def resolve_domain(domain):
         order = [_resolve_with_flaresolverr]
     elif method == "auto":
         if is_local() and not _is_android():
-            # App su questo stesso dispositivo ma non siamo su Android: l'app non puo esserci,
-            # si evita il ping che su Windows impiega circa 2 secondi a fallire
-            alive = False
+            # non siamo su Android: l'app c'e solo con un emulatore, si guarda la porta con un'attesa
+            # breve perche il ping su Windows impiega circa 2 secondi a fallire
+            alive = _local_app_open()
         else:
             alive, _ = _raw_test_connection()
         if alive or (_is_android() and is_local()):
@@ -1888,47 +1923,84 @@ def test_connection():
 # PULIZIA COOKIE SCADUTI
 # ============================================================================
 
+# un sito non piu aperto da questi giorni perde il suo cookie: se serve di nuovo si rifa la verifica
+COOKIE_UNUSED_DAYS = 3
+
+
+def _mark_cookie_used(cookie_file):
+    """Segna l'ultimo uso nella data del file .ua: quella del .txt indica quando il cookie e' stato preso."""
+    try:
+        ua_file = cookie_file[:-4] + ".ua"
+        if os.path.isfile(ua_file) and time.time() - os.path.getmtime(ua_file) > 3600:
+            os.utime(ua_file, None)
+    except Exception:
+        pass
+
+
+def _cookie_file_expired(path, now):
+    """True se il cookie di Cloudflare nel file e' scaduto; senza cf_clearance, se sono scaduti tutti."""
+    clearance, others = [], []
+    with open(path, "r") as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = line.split("\t")
+            if len(parts) < 7:
+                continue
+            try:
+                expires = int(parts[4])
+            except ValueError:
+                expires = 0
+            # 0 = cookie di sessione, senza scadenza: lo elimina il limite sui giorni
+            (clearance if parts[5] == "cf_clearance" else others).append(bool(expires) and expires < now)
+    found = clearance or others
+    return bool(found) and all(found)
+
+
 def cleanup_expired_cookies():
-    """Rimuove i file cookie scaduti dalla cartella dell'addon."""
+    """Elimina i cookie dell'app o di FlareSolverr scaduti o non usati da COOKIE_UNUSED_DAYS giorni.
+    La chiama il servizio all'avvio di Kodi e poi ogni 6 ore. Restituisce quanti siti ha tolto."""
     cookies_dir = os.path.join(config.get_data_path(), "cookies")
     if not os.path.isdir(cookies_dir):
-        return
-
-    now = int(time.time())
-    cleaned = 0
-
-    for filename in os.listdir(cookies_dir):
-        if not filename.endswith(".txt"):
-            continue
-        filepath = os.path.join(cookies_dir, filename)
+        return 0
+    now = time.time()
+    names = set(f.rsplit(".", 1)[0] for f in os.listdir(cookies_dir) if f.endswith((".txt", ".ua")))
+    removed = []
+    domains = set()
+    for name in names:
+        files = [p for p in (os.path.join(cookies_dir, name + ext) for ext in (".txt", ".ua")) if os.path.isfile(p)]
         try:
-            all_expired = True
-            has_cookies = False
-            with open(filepath, "r") as f:
-                for line in f:
-                    line = line.strip()
-                    if not line or line.startswith("#"):
-                        continue
-                    parts = line.split("\t")
-                    if len(parts) >= 7:
-                        has_cookies = True
-                        try:
-                            exp = int(parts[4])
-                            if exp > now:
-                                all_expired = False
-                                break
-                        except ValueError:
-                            pass
+            txt = os.path.join(cookies_dir, name + ".txt")
+            last_use = max(os.path.getmtime(p) for p in files)
+            # un .ua senza il suo .txt non serve piu; un'ora di margine se la verifica e' in corso
+            orphan = not os.path.isfile(txt) and now - last_use > 3600
+            if not (orphan or now - last_use > COOKIE_UNUSED_DAYS * 86400
+                    or (os.path.isfile(txt) and _cookie_file_expired(txt, now))):
+                continue
+            if os.path.isfile(txt):
+                with open(txt, "r") as f:
+                    domains.update(l.split("\t")[0] for l in f if "\tcf_clearance\t" in l)
+            for p in files:
+                os.remove(p)
+            removed.append(name)
+        except Exception as e:
+            logger.info("S4Me: cookie di %s non eliminato: %s" % (name, e))
 
-            if has_cookies and all_expired:
-                os.remove(filepath)
-                cleaned += 1
-                logger.debug("S4Me: rimosso cookie scaduto: %s" % filename)
-        except Exception:
-            pass
-
-    if cleaned:
-        logger.info("S4Me: rimossi %d file cookie scaduti" % cleaned)
+    if domains:
+        # stesso cookie nell'archivio generale (cookies.dat): si rilegge, perche il servizio resta acceso
+        # e nel frattempo le altre azioni di S4Me possono averlo aggiornato
+        try:
+            from core import httptools
+            httptools.load_cookies()
+            for cookie in [c for c in httptools.cj if c.name == "cf_clearance" and c.domain in domains]:
+                httptools.cj.clear(cookie.domain, cookie.path, cookie.name)
+            httptools.save_cookies()
+        except Exception as e:
+            logger.info("S4Me: archivio dei cookie non aggiornato: %s" % e)
+    if removed:
+        logger.info("S4Me: eliminati i cookie vecchi di %d siti: %s" % (len(removed), ", ".join(sorted(removed))))
+    return len(removed)
 
 
 def clear_app_cookies():
