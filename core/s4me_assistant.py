@@ -74,8 +74,10 @@ DEFAULT_RESOLVE_TIMEOUT = 120000
 # Massimo numero di tentativi per risolvere un dominio
 MAX_RESOLVE_RETRIES = 3
 
-# Ricerca globale: attesa per la verifica di un sito (millisecondi), con un solo tentativo
-GLOBAL_SEARCH_RESOLVE_TIMEOUT = 60000
+# Ricerca globale: attesa per la verifica di un sito (millisecondi), con un solo tentativo.
+# Sulla Fire TV Stick la verifica puo durare poco piu di 60 s: con 60 l'app la chiudeva all'ultimo
+# passo. Se la verifica e ferma l'app rinuncia prima da sola (al massimo dopo 75 s)
+GLOBAL_SEARCH_RESOLVE_TIMEOUT = 85000
 
 # Ricerca globale: per questo tempo (secondi) si salta un sito la cui verifica non e stata completata
 FAILED_SKIP_SECONDS = 300
@@ -895,6 +897,17 @@ def _watch_click(domain, done):
             return
 
 
+def _page_loaded(data, html):
+    """False se l'app non e riuscita ad aprire il sito: errore di rete o di certificato, pagina vuota."""
+    if data.get("loadError") or not html:
+        return False
+    if not str(data.get("url") or "").lower().startswith("http"):
+        return False
+    # senza titolo non e il sito: pagina bianca di un caricamento fallito, oppure verifica rimasta a meta
+    # perche il dispositivo era troppo carico per rispondere
+    return bool((data.get("title") or "").strip())
+
+
 def _resolve_with_app(domain):
     """Apre la pagina nella WebView dell'app (telefono o stesso dispositivo) e raccoglie i cookie."""
     import json
@@ -942,7 +955,18 @@ def _resolve_with_app(domain):
         cookies = [c for c in data.get("cookies", []) if c.get("name")]
         if not any(c["name"] == CF_NAME for c in cookies):
             html = next((s.get("source") for s in data.get("htmlSources") or [] if s.get("source")), "")
-            if html and not is_protection_detected(html):
+            # l'app riconosce la verifica anche dal titolo tradotto (es. "Ci siamo quasi...")
+            challenge = is_protection_detected(html) or bool(data.get("blocked") and data.get("title"))
+            if (html or data.get("loadError")) and not challenge and not _page_loaded(data, html):
+                # l'app non ha aperto il sito (es. indirizzo bloccato dal provider): non si sa se ha una
+                # verifica, quindi non si segna tra i siti che non ce l'hanno
+                logger.error("S4Me: app, pagina di %s non caricata (%s)"
+                             % (domain, data.get("loadError") or "pagina vuota"))
+                if attempt >= min(2, attempts):
+                    return False
+                time.sleep(2)
+                continue
+            if html and not challenge:
                 # l'app ha aperto il sito senza nessuna verifica: la verifica vista da Kodi riguarda solo
                 # un indirizzo (es. la vecchia ricerca di GuardaserieX), non il sito. Inutile riaprire
                 # l'app o chiedere un clic: per un po' non la si richiama per questo dominio
